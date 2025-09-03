@@ -1,59 +1,77 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, FileResponse, PlainTextResponse
-from openai import OpenAI
+import asyncio
 import logging
-from dotenv import load_dotenv
 import os
-import io
-import httpx
-import uuid
-import json
-from fastapi import WebSocket, WebSocketDisconnect
+import dotenv
+import resampy
+import numpy as np
 from google import genai
-from google.genai.types import (
-    GenerationConfig,
-    # LiveConnectConfig, # Not directly used in this client-side connect, but good to know
-    SpeechConfig,
-    VoiceConfig,
-    PrebuiltVoiceConfig,
-    HarmBlockThreshold,
-    HarmCategory,
-    Part,
-    Content
-)
-from consts.prompts import SYSTEM_PROMPT
-from consts.consts import VONAGE_VOICE_JWT
+from google.genai import types
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from pydub import AudioSegment
 
-load_dotenv()
+dotenv.load_dotenv()
 
+# --- Configuration (Set these variables) ---
+# Your Gemini API key, passed from your main application's environment
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+client = genai.Client(
+    http_options={"api_version": "v1beta"},
+    api_key=GEMINI_API_KEY,
+)
+
+# Use the appropriate model for live streaming
+GEMINI_LIVE_MODEL = "gemini-2.5-flash-live-preview"
+
+# The public-facing endpoint for your WebSocket server
+WEBSOCKET_ENDPOINT = "wss://f53f44bb0f8c.ngrok-free.app/vonage-ws"
+
+# --- Global State and Logging ---
+app = FastAPI()
+call_registry = {}  # Store call UUIDs
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI()
 
-gemini_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-GEMINI_LIVE_MODEL = "gemini-2.5-flash-preview-native-audio-dialog"
+# --- Helper Functions ---
+def resample_vonage_audio(audio_bytes: bytes) -> bytes:
+    """
+    Resamples 8kHz 16-bit mono PCM audio from Vonage to 16kHz for Gemini.
+    Returns the resampled audio as bytes.
+    """
+    # Convert bytes to a numpy array of signed 16-bit integers
+    audio_np = np.frombuffer(audio_bytes, dtype=np.int16)
 
-# https://f53f44bb0f8c.ngrok-free.app
-NGROK_ID = 'f53f44bb0f8c'
-BASE_URL = f"https://{NGROK_ID}.ngrok-free.app"
-WEBSOCKET_ENDPOINT = f"wss://{BASE_URL.replace('https://', '')}/vonage-ws"
+    # Resample the audio using resampy, which is non-blocking
+    resampled_np = resampy.resample(audio_np, 8000, 16000)
 
-call_registry = {}
-gemini_session_pool = {}
+    # Convert the resampled numpy array back to bytes
+    resampled_bytes = resampled_np.astype(np.int16).tobytes()
+    return resampled_bytes
 
 
-@app.get("/")
-def root():
-    return {"message": "Proxibit Voice Assistant Ready"}
+def convert_gemini_audio(audio_bytes: bytes) -> bytes:
+    """
+    Resamples 24kHz 16-bit mono PCM audio from Gemini to 8kHz for Vonage.
+    """
+    audio_np = np.frombuffer(audio_bytes, dtype=np.int16)
+    resampled_np = resampy.resample(audio_np, 24000, 8000)
+    return resampled_np.astype(np.int16).tobytes()
 
+
+# --- FastAPI Endpoints ---
 
 @app.get("/answer")
 async def answer(uuid: str, conversation_uuid: str):
+    """
+    Initial webhook for a Vonage inbound call.
+    Returns the NCCO (Call Control Object) to connect the call to our WebSocket.
+    """
     call_registry[conversation_uuid] = uuid
-    print(f"Received inbound call webhook for UUID: {uuid}, Conversation UUID: {conversation_uuid}")
-    print(f"Vonage WebSocket URI will be: {WEBSOCKET_ENDPOINT}")
+    logger.info(f"Received inbound call webhook for UUID: {uuid}, Conversation UUID: {conversation_uuid}")
+    logger.info(f"Vonage WebSocket URI will be: {WEBSOCKET_ENDPOINT}")
+
     ncco_actions = [
         {
             "action": "talk",
@@ -63,18 +81,14 @@ async def answer(uuid: str, conversation_uuid: str):
         },
         {
             "action": "connect",
+            "from": "Vonage",
             "endpoint": [
                 {
                     "type": "websocket",
                     "uri": WEBSOCKET_ENDPOINT,
-                    # Vonage's common WebSocket audio formats are:
-                    # "audio/l16;rate=16000" (16-bit PCM, 16kHz)
-                    # "audio/l16;rate=8000" (16-bit PCM, 8kHz)
-                    # Gemini Live API input requires: Raw 16 bit PCM audio at 16kHz little-endian.
-                    # So, "audio/l16;rate=16000" is the ideal choice here.
-                    "content_type": "audio/l16;rate=16000",
+                    "content_type": "audio/l16;rate=8000",
                     "headers": {
-                        "call_uuid": uuid,  # Pass call info to your WebSocket handler
+                        "call_uuid": uuid,
                         "conversation_uuid": conversation_uuid
                     }
                 }
@@ -84,216 +98,113 @@ async def answer(uuid: str, conversation_uuid: str):
     return JSONResponse(ncco_actions)
 
 
-# --- Core WebSocket Endpoint for Live Conversation ---
-
 @app.websocket("/vonage-ws")
 async def websocket_endpoint(websocket: WebSocket):
+    """
+    Core WebSocket Endpoint for the live conversation with Gemini Live API.
+    Handles the bidirectional audio streaming.
+    """
     await websocket.accept()
     logger.info("Vonage WebSocket connection established.")
+
     try:
+        # Get call metadata from the initial message
         vonage_initial_message = await websocket.receive_json()
         conversation_uuid = vonage_initial_message.get("conversation_uuid")
-        call_uuid = call_registry[conversation_uuid]
+        call_uuid = vonage_initial_message.get("call_uuid")
         logger.info(f"Vonage Initial Message - Call UUID: {call_uuid}, Conversation UUID: {conversation_uuid}")
     except Exception as e:
         logger.error(f"Failed to receive initial Vonage JSON message: {e}")
         await websocket.close()
         return
 
-    gemini_live_session = None
-    try:
-        # Define your system instruction
-        system_instruction_text = (
-            "You are Proxibit AI, a friendly and helpful virtual assistant. "
-            "You answer questions in a concise and clear manner. "
-            "Speak in Hebrew unless the user explicitly switches to another language. "
-            "Your goal is to provide excellent customer service."
-        )
+    # Create a queue to buffer audio from Vonage before sending to Gemini
+    audio_queue = asyncio.Queue()
 
-        # --- CRITICAL CHANGE HERE: Corrected system_instruction format ---
-        live_connect_config = genai.types.LiveConnectConfig(
-            response_modalities=["AUDIO", "TEXT"],
-            speech_config=genai.types.SpeechConfig(
-                # voice_config=genai.types.VoiceConfig(prebuilt_voice_config=genai.types.PrebuiltVoiceConfig(voice_name="he-IL-Wavenet-A")),
-            ),
-            # System instruction needs to be a Content object directly
-            system_instruction="You are Proxibit AI a friendly and helpful virtual assistant",
-        )
-        # --- THIS IS THE CRITICAL AND CORRECT PART FOR LIVE API CONNECTION ---
-        # Use 'async with' to ensure the session is properly managed and closed.
-        async with gemini_client.aio.live.connect(
-                model=GEMINI_LIVE_MODEL,  # Pass the model name directly
-                config=live_connect_config
-        ) as gemini_live_session:  # The session object is assigned here
-            logger.info(f"Gemini Live API session started for call {call_uuid}.")
-
-            # --- Bidirectional Audio Streaming Loop ---
+    # --- Asynchronous tasks for concurrent processing ---
+    async def vonage_to_queue():
+        """Listens for Vonage audio and puts it in the queue."""
+        try:
             while True:
-                # 1. Receive audio from Vonage
                 vonage_message = await websocket.receive_bytes()
-
+                await audio_queue.put(vonage_message)
                 if not vonage_message:
+                    # Signal the end of the stream
                     logger.info(f"Vonage WebSocket disconnected for call {call_uuid}.")
                     break
+        except WebSocketDisconnect:
+            logger.info(f"Vonage WebSocket disconnected gracefully for call {call_uuid}.")
+        except Exception as e:
+            logger.error(f"Error receiving from Vonage WebSocket: {e}", exc_info=True)
+        finally:
+            await audio_queue.put(None)  # Signal consumer to exit
 
-                # 2. Send Vonage audio to Gemini Live
-                # Use send_realtime_input for continuous audio streaming
-                await gemini_live_session.send_realtime_input(
-                    audio=genai.types.Blob(data=vonage_message, mime_type="audio/pcm;rate=16000")
-                )
-
-                # 3. Receive responses from Gemini Live
-                # Iterate over the messages received from the Gemini Live session
-                async for chunk in gemini_live_session.receive():
-                    if chunk.audio:
-                        gemini_audio_data = chunk.audio.audio_chunks[0].data
-
-                        # --- Audio Resampling (remains the same) ---
-                        try:
-                            audio_segment = AudioSegment.from_file(
-                                io.BytesIO(gemini_audio_data),
-                                format="raw",
-                                sample_width=2,
-                                channels=1,
-                                frame_rate=24000
-                            )
-                            resampled_audio_segment = audio_segment.set_frame_rate(16000)
-                            vonage_output_audio = resampled_audio_segment.export(
-                                format="raw",
-                                codec="pcm_s16le"
-                            ).read()
-                            await websocket.send_bytes(vonage_output_audio)
-                        except Exception as audio_err:
-                            logger.error(f"Error processing/resampling Gemini audio: {audio_err}", exc_info=True)
-                            pass  # Handle gracefully
-
-                    if chunk.text:
-                        logger.info(f"Gemini (Text): {chunk.text}")  # For debugging/logging
-
-    except WebSocketDisconnect:
-        logger.info(f"Vonage WebSocket disconnected gracefully for call {call_uuid}.")
-    except Exception as e:
-        logger.error(f"Error during WebSocket communication for call {call_uuid}: {e}", exc_info=True)
-    finally:
-        logger.info(f"Cleanup for call {call_uuid}.")
-        # The 'async with' statement handles closing gemini_live_session
-        # We only need to ensure the Vonage websocket is closed if it's still open
-        if websocket.scope["state"] == "CONNECTED":
-            await websocket.close()
-
-
-@app.post("/recording")
-async def recording(request: Request):
-    try:
-        raw_body = await request.body()
-        body = raw_body.decode('utf-8', errors='ignore')
-        print(f"Raw body (utf-8): {body}")
-        if len(raw_body) == 0:
-            return JSONResponse(
-                content=[{"action": "talk", "text": "No input"}],
-                status_code=400
+    async def gemini_stream_processor():
+        """Sends audio from the queue to Gemini and streams back the response."""
+        try:
+            # Define your system instruction as a Content object
+            system_instruction = genai.types.Content(
+                parts=[genai.types.Part(text="You are Proxibit AI a friendly and helpful virtual assistant")]
             )
-        json_body = json.loads(raw_body)
-        recording_url = json_body["recording_url"]
-        print(f"URL: {recording_url}")
-        # Step 1: Download recording
-        filename = f"recording_{uuid.uuid4().hex}.mp3"
-        headers = {
-            "Authorization": f"Bearer {VONAGE_VOICE_JWT}",
-            "Accept": "audio/mpeg, audio/wav, audio/*, */*"
-        }
-        async with httpx.AsyncClient() as aclient:
-            response = await aclient.get(recording_url, headers=headers)
-            if response.status_code == 401:
-                print(f"401 Response body: {response.text}")
 
-            response.raise_for_status()
-            content_type = response.headers.get("Content-Type", "")
-            if not content_type.startswith("audio/"):
-                raise ValueError(f"Invalid content-type: {content_type}")
-            with open(filename, "wb") as f:
-                f.write(response.content)
-
-        # Step 2: Transcribe with Whisper
-        with open(filename, "rb") as f:
-            transcript = client.audio.transcriptions.create(model="whisper-1", file=f, response_format='text')
-            print(transcript)
-
-        user_text = transcript
-        # Step 3: GPT response
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_text}
-        ]
-        chat_response = client.chat.completions.create(
-            model="gpt-3.5-turbo",
-            messages=messages,
-            temperature=0.4,
-            max_tokens=300
-        )
-        reply = chat_response.choices[0].message.content.strip()
-        print(reply)
-        # Step 4: Text-to-Speech
-        tts = client.audio.speech.create(
-            model="tts-1",
-            voice="nova",
-            input=reply
-        )
-        reply_filename = f"reply_{uuid.uuid4().hex}.mp3"
-        with open(reply_filename, "wb") as f:
-            f.write(tts.content)
-
-        # Step 5: Return NCCO to play the response
-        ncco = [
-            {
-                "action": "stream",
-                "streamUrl": [f"{request.base_url}audio/{reply_filename}"]
-            },
-            {
-                "action": "talk",
-                "text": "Thank you for calling. Goodbye."
-            }
-        ]
-        conversation_uuid = json_body["conversation_uuid"]
-        call_uuid = call_registry.get(json_body["conversation_uuid"])
-        if not call_uuid:
-            raise ValueError(f"No call UUID found for conversation {conversation_uuid}")
-        # Step 6: Transfer
-        async with httpx.AsyncClient() as aclient:
-            response = await aclient.patch(
-                f"https://api.nexmo.com/v1/calls/{call_uuid}",
-                headers={
-                    "Authorization": f"Bearer {VONAGE_VOICE_JWT}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "action": "transfer",
-                    "destination": {
-                        "type": "ncco",
-                        "ncco": ncco
-                    }
-                }
+            # Configuration for the Gemini Live session
+            live_connect_config = genai.types.LiveConnectConfig(
+                response_modalities=["AUDIO"],
+                speech_config=genai.types.SpeechConfig(
+                    voice_config=genai.types.VoiceConfig(
+                        prebuilt_voice_config=genai.types.PrebuiltVoiceConfig(
+                            voice_name="Aoede",
+                        )
+                    )
+                ),
+                system_instruction=system_instruction
             )
-            print(response)
-            if response.status_code != 200:
-                print("❌ Transfer failed:", response.status_code, response.text)
-            else:
-                print("✅ Call transferred successfully")
-    except Exception as e:
-        print(f"{str(e)}")
-        return JSONResponse(
-            content=[{"action": "talk", "text": f"שגיאה פנימית: {e}"}],
-            status_code=500
-        )
 
+            # Use 'async with' to ensure the session is properly managed and closed.
+            async with genai.aio.live.connect(
+                    model=GEMINI_LIVE_MODEL,
+                    config=live_connect_config
+            ) as gemini_live_session:
+                logger.info(f"Gemini Live API session started for call {call_uuid}.")
 
-# Serve audio files
-from fastapi.staticfiles import StaticFiles
+                while True:
+                    # Wait for audio from the queue (non-blocking)
+                    vonage_audio_bytes = await audio_queue.get()
+                    if vonage_audio_bytes is None:
+                        logger.info("Audio queue consumer exiting.")
+                        break
 
-os.makedirs("audio", exist_ok=True)
-app.mount("/audio", StaticFiles(directory="."), name="audio")
+                    # Resample Vonage's 8kHz audio to Gemini's 16kHz requirement
+                    resampled_audio = resample_vonage_audio(vonage_audio_bytes)
 
+                    # Send resampled audio to Gemini
+                    await gemini_live_session.send_realtime_input(
+                        audio=genai.types.Blob(data=resampled_audio, mime_type="audio/pcm;rate=16000")
+                    )
 
-@app.get("/reply.mp3")
-async def serve_reply():
-    return FileResponse("reply.mp3", media_type="audio/mpeg")
+                    # Now, process Gemini's responses as they come back
+                    async for chunk in gemini_live_session.receive():
+                        if chunk.audio:
+                            for audio_chunk in chunk.audio.audio_chunks:
+                                gemini_audio_data = audio_chunk.data
+
+                                # Convert Gemini's 24kHz audio back to 8kHz for Vonage
+                                vonage_output_audio = convert_gemini_audio(gemini_audio_data)
+
+                                # Send the audio chunk back to the Vonage WebSocket
+                                await websocket.send_bytes(vonage_output_audio)
+
+        except Exception as e:
+            logger.error(f"Error in Gemini stream processor for call {call_uuid}: {e}", exc_info=True)
+            # Ensure the Vonage WebSocket is closed on error
+            if websocket.scope["state"] == "CONNECTED":
+                await websocket.close()
+        finally:
+            logger.info("Gemini stream processor task finished.")
+
+    # Start both tasks and wait for them to complete
+    producer_task = asyncio.create_task(vonage_to_queue())
+    consumer_task = asyncio.create_task(gemini_stream_processor())
+    await asyncio.gather(producer_task, consumer_task)
+
+    logger.info(f"All tasks for call {call_uuid} completed.")
